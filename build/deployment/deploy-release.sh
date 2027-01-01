@@ -2,6 +2,62 @@
 set -Eeuo pipefail
 umask 022
 
+# Called under the deployment lock after successful health checks.
+# Count the active and actual previous targets, even after a manual rollback.
+prune_releases() {
+    local base=$1 active=$2 prior=$3 keep=$4
+    local dir="$base/releases" history="$base/.release-history"
+    local name path marker sorted last='' older='' tmp
+    local reserve=''
+    local -a candidates=()
+    [[ $base =~ ^/[a-zA-Z0-9/_.-]+$ && $base != / &&
+       $(realpath -e -- "$dir") == "$dir" && -L $base/current &&
+       $(readlink -e -- "$base/current") == "$active" ]] || return 1
+    [[ -n $prior ]] || return 0
+    [[ $prior != "$active" && ( $keep == 2 || $keep == 3 ) ]] || return 1
+
+    # Refuse to descend into volumes (including bind mounts).
+    awk -v prefix="$dir/" 'index($5,prefix)==1 {exit 1}' /proc/self/mountinfo || return 1
+    sorted=$(find "$dir" -mindepth 1 -maxdepth 1 -type d -regextype posix-extended \
+        -regex '.*/build-[0-9]+-[0-9]+-[a-zA-Z0-9]{8}' -printf '%T@ %f\n' | LC_ALL=C sort -rn) || return 1
+    local seen_active=false seen_prior=false
+    while read -r _ name; do
+        [[ $name =~ ^build-[0-9]+-[0-9]+-[a-zA-Z0-9]{8}$ ]] || continue
+        path="$dir/$name"
+        for marker in IgelPortal.Web.dll IgelPortal.Web.runtimeconfig.json; do
+            [[ -f $path/$marker && -s $path/$marker &&
+               $(realpath -e -- "$path/$marker") == "$path/$marker" ]] || continue 2
+        done
+        case "$path" in
+            "$active") seen_active=true ;;
+            "$prior") seen_prior=true ;;
+            *) candidates+=("$path") ;;
+        esac
+    done <<< "$sorted"
+    [[ $seen_active == true && $seen_prior == true ]] || return 1
+
+    # Prefer the last recorded rollback target over directory timestamps.
+    if [[ -f $history && ! -L $history ]]; then
+        read -r last older < "$history" || return 1
+    fi
+    tmp=$(mktemp "$base/.history.XXXXXXXX") || return 1
+    printf '%s %s\n' "$active" "$prior" > "$tmp" && mv -Tf -- "$tmp" "$history" ||
+        { rm -f -- "$tmp"; return 1; }
+    if [[ $keep == 3 && ${#candidates[@]} -gt 0 ]]; then
+        reserve=${candidates[0]}
+        for path in "${candidates[@]}"; do
+            if [[ $last == "$prior" && $path == "$older" ]]; then reserve=$path; fi
+        done
+    fi
+    for path in "${candidates[@]}"; do
+        [[ $path != "${reserve:-}" ]] || continue
+        [[ -L $base/current && $(readlink -e -- "$base/current") == "$active" &&
+           -d $path && ! -L $path && $(realpath -e -- "$path") == "$path" ]] || return 1
+        echo "Removing old release $path"
+        rm -rf --one-file-system -- "$path" || return 1
+    done
+}
+
 [[ $# == 5 ]] || exit 2
 root=$1
 service=$2
@@ -82,3 +138,4 @@ sudo -n systemctl restart "$service"
 verify_health
 trap - EXIT TERM INT
 echo "Activated $release_id."
+prune_releases "$root" "$release" "$previous" 3 || echo "Warning: release cleanup incomplete." >&2
